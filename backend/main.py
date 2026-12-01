@@ -11,6 +11,7 @@ import time
 import random
 import string
 import smtplib
+import requests
 from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
@@ -725,19 +726,9 @@ def admin_audit_logs(limit: int = 100, current_user: dict = Depends(require_admi
 # OTP Password Recovery Flow
 # ==============================================================================
 
-def send_otp_email(email: str, otp: str):
-    sender = os.getenv("EMAIL")
-    password = os.getenv("EMAIL_PASSWORD")
-
-    if not sender or not password:
-        raise ValueError("Email credentials (EMAIL, EMAIL_PASSWORD) not configured in backend environment.")
-
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = "BAJA RuleBot - Password Reset OTP"
-    msg["From"] = sender
-    msg["To"] = email
-
-    html = f"""
+def _build_otp_email_html(otp: str) -> str:
+    """Build the styled HTML body for the 6-digit password reset OTP email."""
+    return f"""
     <html>
     <body style="font-family:Inter,-apple-system,sans-serif; background:#f8fafc; padding:40px;">
       <div style="max-width:480px; margin:0 auto; background:white; 
@@ -766,11 +757,100 @@ def send_otp_email(email: str, otp: str):
     </html>
     """
 
+
+def _send_via_smtp(sender: str, password: str, recipient: str, subject: str, html: str):
+    """Send email over Gmail SMTP (port 465 SSL with port 587 STARTTLS fallback)."""
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = sender
+    msg["To"] = recipient
     msg.attach(MIMEText(html, "html"))
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-        server.login(sender, password)
-        server.sendmail(sender, email, msg.as_string())
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as server:
+            server.login(sender, password)
+            server.sendmail(sender, recipient, msg.as_string())
+            return
+    except (OSError, TimeoutError) as ssl_err:
+        try:
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=10) as server:
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
+                server.login(sender, password)
+                server.sendmail(sender, recipient, msg.as_string())
+                return
+        except (OSError, TimeoutError):
+            raise RuntimeError(
+                "SMTP connection blocked or timed out (cloud free tiers like Render block outbound ports 465/587). "
+                "Set BREVO_API_KEY, RESEND_API_KEY, or EMAIL_WEBHOOK_URL in Render Environment Variables to send via HTTPS."
+            ) from ssl_err
+
+
+def send_otp_email(email: str, otp: str):
+    """
+    Deliver OTP via HTTPS Email API (Brevo, Resend, or Webhook — Render Free Tier compatible)
+    with automatic fallback to Gmail SMTP (for local or paid cloud environments).
+    """
+    subject = "BAJA RuleBot - Password Reset OTP"
+    html = _build_otp_email_html(otp)
+    sender = (os.getenv("SENDER_EMAIL") or os.getenv("EMAIL") or "").strip()
+
+    # 1. Brevo HTTP API (Port 443 HTTPS — works on Render Free Tier)
+    brevo_key = (os.getenv("BREVO_API_KEY") or "").strip()
+    if brevo_key:
+        if not sender:
+            raise ValueError("SENDER_EMAIL or EMAIL must be set in environment to send via Brevo.")
+        resp = requests.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={"api-key": brevo_key, "Content-Type": "application/json", "Accept": "application/json"},
+            json={
+                "sender": {"name": "BAJA RuleBot", "email": sender},
+                "to": [{"email": email}],
+                "subject": subject,
+                "htmlContent": html
+            },
+            timeout=10
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Brevo API error ({resp.status_code}): {resp.text}")
+        return
+
+    # 2. Resend HTTP API (Port 443 HTTPS — works on Render Free Tier)
+    resend_key = (os.getenv("RESEND_API_KEY") or "").strip()
+    if resend_key:
+        from_addr = f"BAJA RuleBot <{sender}>" if sender else "BAJA RuleBot <onboarding@resend.dev>"
+        resp = requests.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
+            json={"from": from_addr, "to": [email], "subject": subject, "html": html},
+            timeout=10
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Resend API error ({resp.status_code}): {resp.text}")
+        return
+
+    # 3. Custom HTTPS Webhook (e.g., Google Apps Script Gmail relay — Port 443 HTTPS)
+    webhook_url = (os.getenv("EMAIL_WEBHOOK_URL") or "").strip()
+    if webhook_url:
+        payload = {"to": email, "subject": subject, "html": html, "otp": otp}
+        webhook_secret = (os.getenv("EMAIL_WEBHOOK_SECRET") or "").strip()
+        if webhook_secret:
+            payload["secret"] = webhook_secret
+        resp = requests.post(webhook_url, json=payload, timeout=15)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Email webhook error ({resp.status_code}): {resp.text}")
+        return
+
+    # 4. Gmail SMTP fallback (for local development or paid servers with open SMTP ports)
+    password = (os.getenv("EMAIL_PASSWORD") or "").strip()
+    if not sender or not password:
+        raise ValueError(
+            "Email service not configured on server. Add BREVO_API_KEY (recommended for Render Free Tier) "
+            "or EMAIL + EMAIL_PASSWORD in Environment Variables."
+        )
+
+    _send_via_smtp(sender, password, email, subject, html)
 
 
 @app.post("/forgot-password/send-otp")

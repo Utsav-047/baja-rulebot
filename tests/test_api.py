@@ -9,7 +9,7 @@ BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bac
 if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
-from main import app, chunk_text, create_access_token, decode_access_token
+from main import app, chunk_text, create_access_token, decode_access_token, send_otp_email
 from database import hash_password, verify_password
 from chatbot import get_answer
 
@@ -212,3 +212,56 @@ def test_admin_audit_logs_authorized():
         assert len(data) == 1
         assert data[0]["ip_address"] == "127.0.0.1"
         assert data[0]["action"] == "USER_LOGIN_SUCCESS"
+
+
+# ==============================================================================
+# 7. OTP Email Delivery (HTTPS Cloud APIs & SMTP Fallback)
+# ==============================================================================
+
+def test_send_otp_email_unconfigured(monkeypatch):
+    """Verify send_otp_email raises a clear ValueError when no email provider is configured."""
+    for key in ("BREVO_API_KEY", "RESEND_API_KEY", "EMAIL_WEBHOOK_URL", "EMAIL", "SENDER_EMAIL", "EMAIL_PASSWORD"):
+        monkeypatch.delenv(key, raising=False)
+
+    with pytest.raises(ValueError, match="Email service not configured"):
+        send_otp_email("driver@baja.org", "123456")
+
+
+def test_send_otp_email_brevo_https(monkeypatch):
+    """Verify Brevo HTTPS API delivery works over port 443 without SMTP."""
+    monkeypatch.setenv("BREVO_API_KEY", "xkeysib-test-key")
+    monkeypatch.setenv("EMAIL", "sender@baja.org")
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.delenv("EMAIL_WEBHOOK_URL", raising=False)
+
+    class FakeResp:
+        status_code = 201
+        text = '{"messageId":"<abc>"}'
+
+    with patch("main.requests.post", return_value=FakeResp()) as mock_post:
+        send_otp_email("driver@baja.org", "654321")
+        mock_post.assert_called_once()
+        args, kwargs = mock_post.call_args
+        assert "api.brevo.com/v3/smtp/email" in args[0]
+        assert kwargs["json"]["to"] == [{"email": "driver@baja.org"}]
+        assert "654321" in kwargs["json"]["htmlContent"]
+
+
+def test_send_otp_email_webhook_https(monkeypatch):
+    """Verify custom HTTPS webhook relay (e.g., Google Apps Script) sends OTP payload."""
+    monkeypatch.delenv("BREVO_API_KEY", raising=False)
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.setenv("EMAIL_WEBHOOK_URL", "https://script.google.com/macros/s/demo/exec")
+
+    class FakeResp:
+        status_code = 200
+        text = "ok"
+
+    with patch("main.requests.post", return_value=FakeResp()) as mock_post:
+        send_otp_email("driver@baja.org", "778899")
+        mock_post.assert_called_once()
+        args, kwargs = mock_post.call_args
+        assert args[0] == "https://script.google.com/macros/s/demo/exec"
+        assert kwargs["json"]["otp"] == "778899"
+        assert kwargs["json"]["to"] == "driver@baja.org"
+

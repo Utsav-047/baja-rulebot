@@ -17,3 +17,10 @@ services:
         value: "openai/gpt-oss-120b"
       - key: DATABASE_URL
         sync: false
+      - key: EMAIL
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: EMAIL_PASSWORD
+        sync: false
+
