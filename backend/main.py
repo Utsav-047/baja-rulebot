@@ -84,6 +84,8 @@ if not os.path.exists(frontend_dir):
 if os.path.exists(frontend_dir):
     app.mount("/app", StaticFiles(directory=frontend_dir, html=True), name="frontend")
 
+BUNDLED_RULEBOOK = os.path.join(BACKEND_DIR, "BAJA SAEINDIA RULBOOK 2026_Rev01_00_1762695140.pdf")
+
 rulebook_text = ""
 rulebook_filename = ""
 otp_cooldown = {}
@@ -311,15 +313,18 @@ async def audit_log_middleware(request: Request, call_next):
 # Startup Event
 # ==============================================================================
 
-@app.on_event("startup")
-async def startup_handler():
+def _ensure_global_rulebook_loaded():
+    """
+    Load the global rulebook from DB chunks, uploaded disk file, or bundled repo PDF.
+    Guarantees the official BAJA rulebook is available even after ephemeral disk resets.
+    """
     global rulebook_text, rulebook_filename
-    print("🚀 Initializing BAJA RuleBot Backend...")
-    init_db()
+    if rulebook_text:
+        return
 
-    # 1. Instantly check if rulebook chunks are already persisted in the database (0ms startup)
+    # 1. Database global chunks
     try:
-        db_text = get_all_chunks_text()
+        db_text = get_all_chunks_text(user_id=None)
         if db_text:
             rulebook_text = db_text
             res = get_global_rulebook()
@@ -329,24 +334,40 @@ async def startup_handler():
     except Exception as e:
         print(f"Database chunks check notice: {e}")
 
-    # 2. Fallback: Check if file exists on disk
+    # 2. Uploaded disk file or bundled official PDF fallback
+    candidate_paths = []
     try:
-        result = get_global_rulebook()
-        if result:
-            filename, filepath = result
-            if os.path.exists(filepath):
-                with open(filepath, "rb") as f:
-                    rulebook_text = extract_text_from_pdf(f)
-                chunks = chunk_text(rulebook_text, chunk_size=500, overlap=75)
-                save_chunks(chunks)
-                rulebook_filename = filename
-                print(f"✅ Loaded rulebook from disk: {filename} ({len(chunks)} chunks)")
-            else:
-                print(f"ℹ️ Global rulebook file path not found: {filepath}")
-        else:
-            print("ℹ️ No global rulebook found in database yet.")
+        res = get_global_rulebook()
+        if res:
+            candidate_paths.append((res[0], res[1]))
     except Exception as e:
-        print(f"⚠️ Startup rulebook load notice: {e}")
+        print(f"Global rulebook lookup notice: {e}")
+
+    if os.path.exists(BUNDLED_RULEBOOK):
+        candidate_paths.append((os.path.basename(BUNDLED_RULEBOOK), BUNDLED_RULEBOOK))
+
+    for fname, fpath in candidate_paths:
+        if fpath and os.path.exists(fpath):
+            try:
+                with open(fpath, "rb") as f:
+                    extracted = extract_text_from_pdf(f)
+                if extracted and extracted.strip():
+                    rulebook_text = extracted
+                    rulebook_filename = fname
+                    chunks = chunk_text(extracted, chunk_size=500, overlap=75)
+                    save_chunks(chunks, user_id=None)
+                    save_chunks_to_chroma(chunks)
+                    print(f"✅ Restored global rulebook from disk: {fname} ({len(chunks)} chunks)")
+                    return
+            except Exception as e:
+                print(f"Rulebook file load notice ({fpath}): {e}")
+
+
+@app.on_event("startup")
+async def startup_handler():
+    print("🚀 Initializing BAJA RuleBot Backend...")
+    init_db()
+    _ensure_global_rulebook_loaded()
 
 
 # ==============================================================================
@@ -456,29 +477,50 @@ def get_my_rulebook(user_id: int):
 async def upload_rulebook(
     file: UploadFile = File(...),
     user_id: int = Form(0),
-    is_global: int = Form(0)
+    is_global: int = Form(0),
+    authorization: str = Header(None)
 ):
     global rulebook_text, rulebook_filename
 
+    owner_id = user_id
+    if authorization:
+        current_user = get_current_user(authorization)
+        owner_id = current_user.get("user_id", user_id)
+        if is_global and not current_user.get("is_admin"):
+            raise HTTPException(status_code=403, detail="Forbidden: Only administrators can replace the global rulebook.")
+    elif is_global:
+        raise HTTPException(status_code=401, detail="Unauthorized: Admin login required to upload global rulebook.")
+    elif not owner_id or owner_id <= 0:
+        raise HTTPException(status_code=401, detail="Please log in to upload a personal rulebook.")
+
     content = await file.read()
-    safe_filename = file.filename.replace(" ", "_").replace("(", "").replace(")", "")
+    safe_filename = os.path.basename(file.filename or "rulebook.pdf").replace(" ", "_").replace("(", "").replace(")", "")
     if is_global:
         safe_filename = "global_" + safe_filename
+    else:
+        safe_filename = f"user_{owner_id}_" + safe_filename
     filepath = os.path.join("uploads", safe_filename)
 
     with open(filepath, "wb") as f:
         f.write(content)
 
     text = extract_text_from_pdf(content)
+    if not text or not text.strip():
+        raise HTTPException(status_code=400, detail="Could not extract readable text from the uploaded PDF.")
 
-    rulebook_text = text
-    rulebook_filename = safe_filename
     word_count = len(text.split())
-
     chunks = chunk_text(text, chunk_size=500, overlap=75)
-    save_chunks(chunks)
-    save_chunks_to_chroma(chunks)
-    save_rulebook_record(user_id, safe_filename, filepath, is_global)
+
+    if is_global:
+        rulebook_text = text
+        rulebook_filename = safe_filename
+        save_chunks(chunks, user_id=None)
+        save_chunks_to_chroma(chunks)
+        save_rulebook_record(None, safe_filename, filepath, is_global=1)
+    else:
+        # Store personal upload isolated to owner_id without modifying global BAJA rulebook
+        save_chunks(chunks, user_id=owner_id)
+        save_rulebook_record(owner_id, safe_filename, filepath, is_global=0)
 
     return {
         "message": "Rulebook uploaded and indexed successfully!",
@@ -497,20 +539,22 @@ async def admin_upload_global(
     global rulebook_text, rulebook_filename
 
     content = await file.read()
-    safe_filename = "global_" + file.filename.replace(" ", "_").replace("(", "").replace(")", "")
+    safe_filename = "global_" + os.path.basename(file.filename or "rulebook.pdf").replace(" ", "_").replace("(", "").replace(")", "")
     filepath = os.path.join("uploads", safe_filename)
 
     with open(filepath, "wb") as f:
         f.write(content)
 
     text = extract_text_from_pdf(content)
+    if not text or not text.strip():
+        raise HTTPException(status_code=400, detail="Could not extract readable text from the uploaded PDF.")
 
     rulebook_text = text
     rulebook_filename = safe_filename
     word_count = len(text.split())
 
     chunks = chunk_text(text, chunk_size=500, overlap=75)
-    save_chunks(chunks)
+    save_chunks(chunks, user_id=None)
     save_chunks_to_chroma(chunks)
     save_rulebook_record(None, safe_filename, filepath, is_global=1)
 
@@ -525,17 +569,10 @@ async def admin_upload_global(
 async def load_rulebook():
     global rulebook_text, rulebook_filename
     try:
-        result = get_global_rulebook()
-        if result:
-            filename, filepath = result
-            if os.path.exists(filepath):
-                with open(filepath, "rb") as f:
-                    rulebook_text = extract_text_from_pdf(f)
-                rulebook_filename = filename
-                chunks = chunk_text(rulebook_text, chunk_size=500, overlap=75)
-                save_chunks(chunks)
-                save_chunks_to_chroma(chunks)
-                return {"message": "Rulebook loaded!", "filename": filename, "loaded": True}
+        rulebook_text = ""
+        _ensure_global_rulebook_loaded()
+        if rulebook_text:
+            return {"message": "Rulebook loaded!", "filename": rulebook_filename, "loaded": True}
         return {"message": "No global rulebook found", "loaded": False}
     except Exception as e:
         return {"message": str(e), "loaded": False}
@@ -547,28 +584,16 @@ async def load_rulebook():
 
 @app.post("/chat")
 async def chat(request: ChatRequest):
-    global rulebook_text
+    _ensure_global_rulebook_loaded()
+    user_context_text = get_all_chunks_text(user_id=request.user_id) or rulebook_text
 
-    if not rulebook_text:
-        rulebook_text = get_all_chunks_text()
-        if not rulebook_text:
-            try:
-                result = get_global_rulebook()
-                if result:
-                    filename, filepath = result
-                    if os.path.exists(filepath):
-                        with open(filepath, "rb") as f:
-                            rulebook_text = extract_text_from_pdf(f)
-            except Exception as e:
-                print(f"Auto-load error: {e}")
-
-    if not rulebook_text:
+    if not user_context_text:
         return JSONResponse(
             status_code=400,
             content={"error": "Please upload a rulebook first or contact administrator."}
         )
 
-    answer = get_answer(request.question, rulebook_text, request.role)
+    answer = get_answer(request.question, user_context_text, request.role, user_id=request.user_id)
 
     chat_id = 0
     if request.user_id > 0:
@@ -610,28 +635,16 @@ def history(user_id: int, authorization: str = Header(None)):
 
 @app.post("/checklist/generate")
 def checklist_generate(request: ChecklistGenerateRequest):
-    global rulebook_text
+    _ensure_global_rulebook_loaded()
+    user_context_text = get_all_chunks_text(user_id=request.user_id) or rulebook_text
 
-    if not rulebook_text:
-        rulebook_text = get_all_chunks_text()
-        if not rulebook_text:
-            try:
-                result = get_global_rulebook()
-                if result:
-                    filename, filepath = result
-                    if os.path.exists(filepath):
-                        with open(filepath, "rb") as f:
-                            rulebook_text = extract_text_from_pdf(f)
-            except Exception as e:
-                print(f"Auto-load error: {e}")
-
-    if not rulebook_text:
+    if not user_context_text:
         return JSONResponse(
             status_code=400,
             content={"error": "Please upload a rulebook first!"}
         )
 
-    items_text = get_checklist_items(request.category, rulebook_text, request.role)
+    items_text = get_checklist_items(request.category, user_context_text, request.role, user_id=request.user_id)
     return {"items": items_text}
 
 @app.post("/checklist/save")

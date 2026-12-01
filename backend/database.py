@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import hashlib
 import secrets
@@ -159,9 +160,17 @@ def init_db():
             CREATE TABLE IF NOT EXISTS rulebook_chunks (
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 chunk_text LONGTEXT NOT NULL,
-                chunk_index INT NOT NULL
+                chunk_index INT NOT NULL,
+                user_id INT DEFAULT NULL,
+                INDEX idx_chunks_user_id (user_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """)
+
+        # Non-destructive migration for existing rulebook_chunks tables
+        try:
+            cursor.execute("ALTER TABLE rulebook_chunks ADD COLUMN user_id INT DEFAULT NULL")
+        except Exception:
+            pass
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS password_otp (
@@ -434,15 +443,80 @@ def get_vector_store():
     return _embedding_model, _collection
 
 
-def save_chunks(chunks):
-    """Save chunks into MySQL as persistent relational backup."""
+_STOPWORDS = {
+    "what", "when", "where", "which", "whom", "whose", "with", "from", "that", "this",
+    "these", "those", "have", "does", "doing", "done", "about", "into", "your", "there",
+    "their", "they", "them", "then", "than", "should", "could", "would", "will", "shall",
+    "must", "been", "being", "were", "here", "only", "also", "very", "more", "most",
+    "some", "such", "rule", "rules", "baja", "saeindia", "tell", "explain", "give", "list"
+}
+_DOMAIN_SHORT_TOKENS = {
+    "hv", "lv", "ev", "ic", "od", "wt", "id", "ts", "glv", "bms", "imd", "ams",
+    "ses", "iia", "4wd", "awd", "ecu", "soc", "led", "rpm", "kill"
+}
+
+
+def _score_chunks_by_keywords(question: str, chunk_rows: list, top_n: int = 6) -> list:
+    """
+    Score chunks using punctuation-stripped keyword matching, bigram phrase bonuses,
+    term-frequency weighting, and Table-of-Contents dot-leader penalties.
+    """
+    if not chunk_rows:
+        return []
+
+    tokens = re.findall(r"[a-z0-9]+(?:\.[0-9]+)*", question.lower())
+    keywords = [t for t in tokens if (len(t) > 3 and t not in _STOPWORDS) or t in _DOMAIN_SHORT_TOKENS]
+    keywords = list(dict.fromkeys(keywords))
+
+    if not keywords:
+        return [row[0] if isinstance(row, (tuple, list)) else row for row in chunk_rows[:top_n]]
+
+    phrases = [f"{keywords[i]} {keywords[i + 1]}" for i in range(len(keywords) - 1)]
+
+    scored = []
+    for row in chunk_rows:
+        chunk = row[0] if isinstance(row, (tuple, list)) else row
+        cl = chunk.lower()
+
+        distinct_hits = 0
+        freq_score = 0
+        for kw in keywords:
+            cnt = cl.count(kw)
+            if cnt > 0:
+                distinct_hits += 1
+                freq_score += min(cnt, 4)
+
+        if distinct_hits == 0:
+            continue
+
+        phrase_hits = sum(1 for p in phrases if p in cl)
+        toc_penalty = 8 if cl.count(".....") >= 3 else 0
+        total_score = (distinct_hits * 10) + (phrase_hits * 12) + freq_score - toc_penalty
+        scored.append((total_score, chunk))
+
+    scored.sort(reverse=True, key=lambda x: x[0])
+    return [chunk for _, chunk in scored[:top_n]]
+
+
+def save_chunks(chunks, user_id=None):
+    """
+    Persist rulebook chunks into MySQL.
+    Global rulebook chunks are stored with user_id=NULL; personal user uploads
+    are isolated by user_id so they never overwrite the global BAJA rulebook.
+    """
+    scope_uid = user_id if (user_id is not None and int(user_id) > 0) else None
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("DELETE FROM rulebook_chunks")
-    for i, chunk in enumerate(chunks):
-        cursor.execute(
-            "INSERT INTO rulebook_chunks (chunk_text, chunk_index) VALUES (%s, %s)",
-            (chunk, i)
+    if scope_uid is None:
+        cursor.execute("DELETE FROM rulebook_chunks WHERE user_id IS NULL")
+    else:
+        cursor.execute("DELETE FROM rulebook_chunks WHERE user_id = %s", (scope_uid,))
+
+    if chunks:
+        rows = [(chunk, i, scope_uid) for i, chunk in enumerate(chunks)]
+        cursor.executemany(
+            "INSERT INTO rulebook_chunks (chunk_text, chunk_index, user_id) VALUES (%s, %s, %s)",
+            rows
         )
     conn.commit()
     cursor.close()
@@ -450,7 +524,7 @@ def save_chunks(chunks):
 
 
 def save_chunks_to_chroma(chunks):
-    """Embed and index chunks into ChromaDB."""
+    """Embed and index global chunks into ChromaDB."""
     model, collection = get_vector_store()
     if collection is None or model is None:
         print("ℹ️ ChromaDB unavailable; indexed into MySQL.")
@@ -472,8 +546,18 @@ def save_chunks_to_chroma(chunks):
         print(f"✅ Saved {len(chunks)} chunks to ChromaDB")
 
 
-def search_chunks(question, top_n=5):
-    """Search for relevant chunks using cosine similarity embeddings in ChromaDB with MySQL fallback."""
+def search_chunks(question, top_n=6, user_id=None):
+    """
+    Retrieve relevant rulebook chunks.
+    Checks user-specific chunks first if present, then ChromaDB vector search,
+    and falls back to weighted MySQL keyword/phrase search on global chunks.
+    """
+    scope_uid = user_id if (user_id is not None and int(user_id) > 0) else None
+    if scope_uid is not None:
+        personal_hits = search_chunks_mysql(question, top_n=top_n, user_id=scope_uid, strict_user=True)
+        if personal_hits:
+            return personal_hits
+
     model, collection = get_vector_store()
     if collection is not None and model is not None:
         try:
@@ -488,50 +572,65 @@ def search_chunks(question, top_n=5):
         except Exception as e:
             print(f"ChromaDB search notice: {e}")
 
-    # Fallback to MySQL keyword matching
-    return search_chunks_mysql(question, top_n)
+    return search_chunks_mysql(question, top_n=top_n, user_id=None)
 
 
-def search_chunks_mysql(question, top_n=5):
-    """Fallback text search in MySQL rulebook_chunks table."""
+def search_chunks_mysql(question, top_n=6, user_id=None, strict_user=False):
+    """Weighted keyword and phrase search in MySQL rulebook_chunks table."""
     try:
         conn = get_connection()
         cursor = conn.cursor()
-        question_words = [w for w in question.lower().split() if len(w) > 3]
+        scope_uid = user_id if (user_id is not None and int(user_id) > 0) else None
 
-        if not question_words:
-            cursor.execute("SELECT chunk_text FROM rulebook_chunks LIMIT %s", (top_n,))
-            results = cursor.fetchall()
-            cursor.close()
-            conn.close()
-            return [r[0] for r in results]
+        if scope_uid is not None:
+            cursor.execute(
+                "SELECT chunk_text FROM rulebook_chunks WHERE user_id = %s ORDER BY chunk_index ASC",
+                (scope_uid,)
+            )
+            user_rows = cursor.fetchall()
+            if user_rows:
+                hits = _score_chunks_by_keywords(question, user_rows, top_n=top_n)
+                if hits or strict_user:
+                    cursor.close()
+                    conn.close()
+                    return hits
 
-        cursor.execute("SELECT chunk_text FROM rulebook_chunks")
-        all_chunks = cursor.fetchall()
+        cursor.execute(
+            "SELECT chunk_text FROM rulebook_chunks WHERE user_id IS NULL ORDER BY chunk_index ASC"
+        )
+        global_rows = cursor.fetchall()
+        if not global_rows and not strict_user:
+            cursor.execute("SELECT chunk_text FROM rulebook_chunks ORDER BY chunk_index ASC")
+            global_rows = cursor.fetchall()
+
         cursor.close()
         conn.close()
-
-        scored = []
-        for row in all_chunks:
-            chunk = row[0]
-            chunk_lower = chunk.lower()
-            score = sum(1 for word in question_words if word in chunk_lower)
-            if score > 0:
-                scored.append((score, chunk))
-
-        scored.sort(reverse=True, key=lambda x: x[0])
-        return [chunk for score, chunk in scored[:top_n]]
+        return _score_chunks_by_keywords(question, global_rows, top_n=top_n)
     except Exception as e:
         print(f"MySQL search fallback error: {e}")
         return []
 
 
-def get_all_chunks_text():
-    """Retrieve concatenated text of all indexed rulebook chunks directly from MySQL."""
+def get_all_chunks_text(user_id=None):
+    """Retrieve concatenated text of indexed global (or user) rulebook chunks from MySQL."""
     try:
         conn = get_connection()
         cursor = conn.cursor()
-        cursor.execute("SELECT chunk_text FROM rulebook_chunks ORDER BY chunk_index ASC")
+        scope_uid = user_id if (user_id is not None and int(user_id) > 0) else None
+        if scope_uid is not None:
+            cursor.execute(
+                "SELECT chunk_text FROM rulebook_chunks WHERE user_id = %s ORDER BY chunk_index ASC",
+                (scope_uid,)
+            )
+            rows = cursor.fetchall()
+            if rows:
+                cursor.close()
+                conn.close()
+                return "\n\n".join([r[0] for r in rows if r[0]])
+
+        cursor.execute(
+            "SELECT chunk_text FROM rulebook_chunks WHERE user_id IS NULL ORDER BY chunk_index ASC"
+        )
         rows = cursor.fetchall()
         cursor.close()
         conn.close()

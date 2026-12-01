@@ -505,8 +505,15 @@
     formData.append('file', file)
     formData.append('user_id', userId)
 
-    fetch(`${BACKEND_URL}/upload`, { method: 'POST', body: formData })
-    .then(r => r.json())
+    const authHeaders = window.getAuthHeaders ? window.getAuthHeaders() : {}
+    fetch(`${BACKEND_URL}/upload`, { method: 'POST', headers: authHeaders, body: formData })
+    .then(async r => {
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) {
+        throw new Error(data.detail || data.error || 'Upload failed')
+      }
+      return data
+    })
     .then(data => {
       clearInterval(interval)
       progressFill.style.width = '100%'
@@ -529,11 +536,11 @@
         document.getElementById('chatBtn').classList.remove('hidden')
       }, 500)
     })
-    .catch(() => {
+    .catch(err => {
       clearInterval(interval)
       progressWrap.classList.add('hidden')
       document.getElementById('errorBox').classList.remove('hidden')
-      document.getElementById('errorText').textContent = 'Upload failed! Please check backend is running.'
+      document.getElementById('errorText').textContent = err.message || 'Upload failed! Please check backend is running.'
       document.getElementById('statStatus').textContent = 'Failed ❌'
       btn.disabled = false
       btn.innerHTML = '<span class="material-symbols-outlined text-sm">upload</span> Retry Upload'

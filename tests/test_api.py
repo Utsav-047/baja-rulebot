@@ -10,7 +10,7 @@ if BACKEND_DIR not in sys.path:
     sys.path.insert(0, BACKEND_DIR)
 
 from main import app, chunk_text, create_access_token, decode_access_token, send_otp_email
-from database import hash_password, verify_password
+from database import hash_password, verify_password, _score_chunks_by_keywords
 from chatbot import get_answer
 
 client = TestClient(app)
@@ -264,4 +264,39 @@ def test_send_otp_email_webhook_https(monkeypatch):
         assert args[0] == "https://script.google.com/macros/s/demo/exec"
         assert kwargs["json"]["otp"] == "778899"
         assert kwargs["json"]["to"] == "driver@baja.org"
+
+
+# ==============================================================================
+# 8. Keyword Search Scoring & Global Rulebook Isolation
+# ==============================================================================
+
+def test_keyword_scoring_strips_punctuation_and_ranks_phrases():
+    """Verify keyword scorer handles punctuation and ranks phrase matches above TOC noise."""
+    chunks = [
+        ("Table of contents ..... roll cage ..... 12 ..... material ..... 15 ..... requirements .....",),
+        ("B.3.2.1 Roll Cage Material Requirements: All tubular steel must be AISI 1018 or 4130.",),
+        ("Brake fluid DOT 4 and hydraulic brake lines must be securely mounted.",),
+    ]
+    results = _score_chunks_by_keywords("What are the roll cage material requirements?", chunks, top_n=2)
+    assert len(results) == 2
+    assert "AISI 1018 or 4130" in results[0]
+
+
+def test_upload_requires_login_and_blocks_non_admin_global():
+    """Verify anonymous /upload and non-admin global /upload are rejected."""
+    files = {"file": ("test.pdf", b"%PDF-1.4 demo", "application/pdf")}
+
+    # Anonymous non-global upload (user_id=0)
+    resp_anon = client.post("/upload", files=files, data={"user_id": 0, "is_global": 0})
+    assert resp_anon.status_code == 401
+
+    # Authenticated non-admin attempting is_global=1
+    user_token = create_access_token(user_id=22, name="Member", email="m@baja.org", role="Team Member", is_admin=0)
+    resp_non_admin = client.post(
+        "/upload",
+        files={"file": ("test.pdf", b"%PDF-1.4 demo", "application/pdf")},
+        data={"user_id": 22, "is_global": 1},
+        headers={"Authorization": f"Bearer {user_token}"}
+    )
+    assert resp_non_admin.status_code == 403
 

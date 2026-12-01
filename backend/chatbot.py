@@ -57,7 +57,7 @@ def request_llm_completion(prompt: str, api_key: str) -> tuple:
     return None, last_error
 
 
-def get_answer(question: str, rulebook_text: str, role: str) -> str:
+def get_answer(question: str, rulebook_text: str, role: str, user_id: int = None) -> str:
     """
     Generate an AI compliance answer tailored to the user's role using RAG context.
     """
@@ -90,7 +90,7 @@ def get_answer(question: str, rulebook_text: str, role: str) -> str:
     # ----------------------------
     # Retrieve relevant chunks via Vector / Keyword Search
     # ----------------------------
-    relevant_chunks = search_chunks(question)
+    relevant_chunks = search_chunks(question, user_id=user_id)
 
     if relevant_chunks:
         context = "\n\n".join(relevant_chunks)
@@ -205,11 +205,11 @@ BAJA SAEINDIA Rulebook 2026
     return f"⚠️ **AI Service Error:** {error}. Please verify your API key and quota."
 
 
-def get_checklist_items(category: str, rulebook_text: str, role: str) -> str:
+def get_checklist_items(category: str, rulebook_text: str, role: str, user_id: int = None) -> str:
     """
     Generate numbered checklist items for technical inspection or event readiness.
     """
-    relevant_chunks = search_chunks(category)
+    relevant_chunks = search_chunks(category, user_id=user_id)
 
     if relevant_chunks:
         context = "\n\n".join(relevant_chunks)

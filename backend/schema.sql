@@ -43,7 +43,9 @@ CREATE TABLE IF NOT EXISTS rulebooks (
 CREATE TABLE IF NOT EXISTS rulebook_chunks (
     id INT AUTO_INCREMENT PRIMARY KEY,
     chunk_text LONGTEXT NOT NULL,
-    chunk_index INT NOT NULL
+    chunk_index INT NOT NULL,
+    user_id INT DEFAULT NULL,
+    INDEX idx_chunks_user_id (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- 5. Password Reset OTP Table
