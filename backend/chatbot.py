@@ -1,7 +1,7 @@
 import os
 import requests
 from dotenv import load_dotenv
-from database import search_chunks
+from database import search_chunks, _score_chunks_by_keywords
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 load_dotenv()
@@ -24,8 +24,7 @@ def request_llm_completion(prompt: str, api_key: str) -> tuple:
         preferred_model,
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
-        "qwen/qwen3.8-27b",
-        "llama-3.3-70b-versatile"
+        "qwen/qwen3.8-27b"
     ]
     models_to_try = list(dict.fromkeys(candidate_models))
 
@@ -91,6 +90,10 @@ def get_answer(question: str, rulebook_text: str, role: str, user_id: int = None
     # Retrieve relevant chunks via Vector / Keyword Search
     # ----------------------------
     relevant_chunks = search_chunks(question, user_id=user_id)
+    if not relevant_chunks and rulebook_text:
+        words = rulebook_text.split()
+        in_mem_chunks = [" ".join(words[i:i + 500]) for i in range(0, len(words), 425)]
+        relevant_chunks = _score_chunks_by_keywords(question, in_mem_chunks, top_n=6)
 
     if relevant_chunks:
         context = "\n\n".join(relevant_chunks)
